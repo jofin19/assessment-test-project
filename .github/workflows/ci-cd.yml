@@ -1,0 +1,166 @@
+name: Build, Scan, and Deploy to EKS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "k8s/**"
+      - ".github/workflows/ci-cd.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "k8s/**"
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: payments-api-prod
+  EKS_CLUSTER: payments-api-prod
+  AWS_ROLE_ARN: arn:aws:iam::123456789012:role/payments-api-prod-github-deploy-role
+
+jobs:
+  # Gate 1A: Unit Tests, Dockerfile Lint & K8s Schema Validation
+  unit-test-and-lint:
+    name: Unit Tests & Linting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies and run unit tests
+        working-directory: app
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm test
+
+      - name: Lint Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: app/Dockerfile
+
+      - name: Validate Kubernetes manifests
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar xz
+          kubectl kustomize k8s/base | ./kubeconform -strict -ignore-missing-schemas -summary
+
+  # Gate 1B: Source Dependencies, Secrets & IaC Misconfigurations (Trivy FS)
+  trivy-repo-scan:
+    name: Trivy Filesystem & IaC Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan dependencies, secrets, and K8s/Docker configs
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,misconfig,secret"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "HIGH,CRITICAL"
+
+  # Gate 2: Docker Build & Container Image Vulnerability Scan (Trivy Image)
+  build-and-image-scan:
+    name: Build & Trivy Image Scan
+    needs: [unit-test-and-lint, trivy-repo-scan]
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate immutable image tag
+        id: meta
+        run: echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image locally for scanning
+        uses: docker/build-push-action@v6
+        with:
+          context: ./app
+          load: true
+          tags: local/payments-api:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan built Docker image for OS and library CVEs
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: "image"
+          image-ref: "local/payments-api:${{ steps.meta.outputs.tag }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "HIGH,CRITICAL"
+
+      - name: Authenticate to AWS via OIDC
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Tag and push immutable image to ECR
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          REGISTRY="${{ steps.ecr.outputs.registry }}"
+          FULL_IMAGE="${REGISTRY}/${ECR_REPOSITORY}:${{ steps.meta.outputs.tag }}"
+          docker tag "local/payments-api:${{ steps.meta.outputs.tag }}" "$FULL_IMAGE"
+          docker push "$FULL_IMAGE"
+
+  # Gate 3: Production EKS Deployment with Automatic Rollback
+  deploy-eks:
+    name: Deploy to Production EKS
+    needs: build-and-image-scan
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://api.example.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Configure kubeconfig
+        run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER"
+
+      - name: Deploy new image and verify rollout
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          IMAGE_URI="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${{ needs.build-and-image-scan.outputs.image_tag }}"
+
+          cd k8s/base
+          kustomize edit set image 123456789012.dkr.ecr.us-east-1.amazonaws.com/payments-api-prod="$IMAGE_URI"
+          kubectl apply -k .
+
+          if ! kubectl rollout status deployment/payments-api -n prod-app --timeout=180s; then
+            echo "Rollout failed; rolling back immediately"
+            kubectl rollout undo deployment/payments-api -n prod-app
+            exit 1
+          fi

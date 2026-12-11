@@ -1,0 +1,5 @@
+# Enforce mandatory peer review per domain
+*                       @org/platform-engineering
+/terraform/             @org/cloud-security @org/platform-engineering
+/.github/workflows/     @org/cloud-security @org/platform-engineering
+/k8s/                   @org/platform-engineering
