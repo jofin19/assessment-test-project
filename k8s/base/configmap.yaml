@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payments-api-config
+  namespace: prod-app
+data:
+  NODE_ENV: "production"
+  PORT: "3000"
+  APP_VERSION: "1.0.0"

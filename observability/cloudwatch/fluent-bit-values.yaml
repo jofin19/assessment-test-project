@@ -1,0 +1,29 @@
+serviceAccount:
+  create: true
+  name: fluent-bit
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/payments-api-prod-fluentbit-irsa
+
+cloudWatchLogs:
+  enabled: true
+  region: us-east-1
+  logGroupName: /aws/eks/payments-api-prod/application
+  logGroupTemplate: /aws/eks/payments-api-prod/application
+  logStreamPrefix: fluentbit-
+  autoCreateGroup: false
+
+input:
+  tail:
+    Path: /var/log/containers/*prod-app*.log
+    Parser: cri
+    Tag: kube.*
+    Mem_Buf_Limit: 10MB
+    Skip_Long_Lines: On
+
+filter:
+  kubernetes:
+    Match: kube.*
+    Merge_Log: On
+    Keep_Log: Off
+    K8S-Logging.Parser: On
+    K8S-Logging.Exclude: On

@@ -1,0 +1,57 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: payments-api-alerts
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: payments-api.rules
+      rules:
+        - alert: PaymentsApiHighErrorRate
+          expr: |
+            sum(rate(http_requests_total{namespace="prod-app", status_code=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total{namespace="prod-app"}[5m])) > 0.05
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "High 5xx error rate on payments-api"
+            description: "More than 5% of HTTP requests in prod-app returned 5xx over the last 5 minutes."
+
+        - alert: PaymentsApiHighLatencyP95
+          expr: |
+            histogram_quantile(
+              0.95,
+              sum(rate(http_request_duration_seconds_bucket{namespace="prod-app"}[5m])) by (le)
+            ) > 0.5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "P95 latency above 500ms on payments-api"
+            description: "95th percentile HTTP latency has exceeded 500ms for 5 minutes."
+
+        - alert: PaymentsApiPodCrashLooping
+          expr: |
+            increase(kube_pod_container_status_restarts_total{namespace="prod-app"}[15m]) > 3
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Pod restarting repeatedly in prod-app"
+            description: "Pod {{ $labels.pod }} restarted more than 3 times in 15 minutes."
+
+        - alert: PaymentsApiHighMemory
+          expr: |
+            container_memory_working_set_bytes{namespace="prod-app", container="payments-api"}
+            /
+            kube_pod_container_resource_limits{namespace="prod-app", container="payments-api", resource="memory"} > 0.85
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Container memory usage above 85%"
+            description: "Pod {{ $labels.pod }} is using over 85% of its memory limit."

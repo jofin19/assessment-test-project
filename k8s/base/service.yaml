@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: payments-api
+  namespace: prod-app
+  labels:
+    app: payments-api
+spec:
+  type: ClusterIP
+  selector:
+    app: payments-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
